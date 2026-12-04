@@ -3,6 +3,8 @@ package com.example.bodega
 import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.MessageDigest
 
 data class StoredCredential(
@@ -32,6 +34,9 @@ class VaultSecurity(context: Context) {
         }
         if (!prefs.contains(KEY_CREDENTIALS)) {
             prefs.edit().putString(KEY_CREDENTIALS, "").apply()
+        }
+        if (!prefs.contains(KEY_OFFLINE_QUEUE)) {
+            prefs.edit().putString(KEY_OFFLINE_QUEUE, "[]").apply()
         }
     }
 
@@ -112,9 +117,72 @@ class VaultSecurity(context: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    // --- AGREGADO PARA COMUNICACION SEGURA CON ARDUINO Y SINCRONIZACION OFFLINE ---
+
+    fun calcularFirmaTrama(datos: String): String {
+        var h = 5381UL
+        val combinado = "$SHARED_SECRET|$datos"
+        for (ch in combinado) {
+            h = ((h shl 5) + h) + ch.code.toULong()
+        }
+        val truncado32 = h and 0xFFFFFFFFUL
+        return truncado32.toString(16).uppercase().padStart(8, '0')
+    }
+
+    fun construirPaqueteSeguro(tipo: String, seq: Long, payload: String): String {
+        val cuerpo = "$tipo|$seq|$payload"
+        val firma = calcularFirmaTrama(cuerpo)
+        return "<$cuerpo|$firma>\n"
+    }
+
+    fun validarYParsearPaquete(paqueteCrudo: String): Triple<String, String, String>? {
+        val limpio = paqueteCrudo.trim()
+        if (!limpio.startsWith("<") || !limpio.endsWith(">")) return null
+        val contenido = limpio.substring(1, limpio.length - 1)
+        val partes = contenido.split("|")
+        if (partes.size != 4) return null
+
+        val tipo = partes[0]
+        val timestamp = partes[1]
+        val payload = partes[2]
+        val firmaRecibida = partes[3]
+
+        val cuerpo = "$tipo|$timestamp|$payload"
+        if (firmaRecibida != calcularFirmaTrama(cuerpo)) return null
+
+        return Triple(tipo, timestamp, payload)
+    }
+
+    fun encolarEventoOffline(canal: String, evento: String) {
+        val actual = JSONArray(prefs.getString(KEY_OFFLINE_QUEUE, "[]"))
+        val item = JSONObject().apply {
+            put("timestamp", System.currentTimeMillis())
+            put("canal", canal)
+            put("evento", evento)
+        }
+        actual.put(item)
+        prefs.edit().putString(KEY_OFFLINE_QUEUE, actual.toString()).apply()
+        saveAuditNote("[$canal] $evento")
+    }
+
+    fun obtenerEventosPendientes(): List<JSONObject> {
+        val arr = JSONArray(prefs.getString(KEY_OFFLINE_QUEUE, "[]"))
+        val lista = mutableListOf<JSONObject>()
+        for (i in 0 until arr.length()) {
+            lista.add(arr.getJSONObject(i))
+        }
+        return lista
+    }
+
+    fun limpiarColaOffline() {
+        prefs.edit().putString(KEY_OFFLINE_QUEUE, "[]").apply()
+    }
+
     companion object {
         private const val KEY_HASH = "master_key_sha256"
         private const val KEY_LAST_NOTE = "last_encrypted_note"
         private const val KEY_CREDENTIALS = "encrypted_credentials_list"
+        private const val KEY_OFFLINE_QUEUE = "offline_sync_queue"
+        private const val SHARED_SECRET = "BOVEDA_ISO27400_KEY"
     }
 }

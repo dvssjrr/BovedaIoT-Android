@@ -115,6 +115,7 @@ fun LoginScreen(
                     onSuccess()
                 } else {
                     failedCount++
+                    security.encolarEventoOffline("Auth", "Rechazo 401 clave maestra (intento #$failedCount)")
                     errorText = "401: Credencial inválida. Bóveda bloqueada por defecto (Fail-Safe)."
                 }
             },
@@ -133,6 +134,7 @@ fun VaultDashboardScreen(
 ) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+    val btManager = remember { ArduinoBluetoothManager(context, security) }
 
     var activeRole by remember { mutableStateOf("Administrador (Wi-Fi/HTTPS)") }
     var monitoringActive by remember { mutableStateOf(true) }
@@ -155,19 +157,37 @@ fun VaultDashboardScreen(
         )
     }
 
+    val estadoBt by btManager.estadoConexion.collectAsState()
+    val eventosArduino by btManager.historialEventos.collectAsState()
+
+    fun intentarConectarHc05() {
+        val hc05 = btManager.buscarDispositivoEmparejado("HC-05")
+        if (hc05 != null) {
+            vaultStatus = "CONECTANDO CON HC-05..."
+            btManager.conectar(hc05)
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Iniciando enlace serial con ${hc05.name}...")) + logs
+        } else {
+            failedAttempts++
+            vaultStatus = "BLOQUEADA (Fail-Safe: HC-05 no emparejado)"
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "No se encontró HC-05 emparejado en ajustes.")) + logs
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val denied = result.filterValues { !it }.keys
-        val msg = if (denied.isEmpty()) {
-            "Permisos Bluetooth/red concedidos."
+        if (denied.isEmpty()) {
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Permisos Bluetooth/red concedidos.")) + logs
+            intentarConectarHc05()
         } else {
-            "Permisos denegados (${denied.joinToString()}). Fail-Safe activo."
+            failedAttempts++
+            vaultStatus = "BLOQUEADA (Fail-Safe: sin permisos BT)"
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Permisos denegados (${denied.joinToString()}). Fail-Safe activo.")) + logs
         }
-        logs = listOf(LogEntry(nowTime(), "Bluetooth", msg)) + logs
     }
 
-    LaunchedEffect(Unit) {
+    fun solicitarPermisosYConectar() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val missing = listOf(
                 Manifest.permission.BLUETOOTH_CONNECT,
@@ -177,12 +197,45 @@ fun VaultDashboardScreen(
             }
             if (missing.isNotEmpty()) {
                 permissionLauncher.launch(missing.toTypedArray())
+            } else {
+                intentarConectarHc05()
+            }
+        } else {
+            intentarConectarHc05()
+        }
+    }
+
+    LaunchedEffect(estadoBt) {
+        when (estadoBt) {
+            EstadoConexion.CONECTADO_SEGURO -> {
+                vaultStatus = "ENLACE BT SEGURO ACTIVO (HC-05)"
+            }
+            EstadoConexion.RECONECTANDO -> {
+                vaultStatus = "RECONECTANDO AUTOMATICAMENTE (Fail-Safe)..."
+            }
+            EstadoConexion.CONECTANDO -> {
+                vaultStatus = "ESTABLECIENDO ENLACE SERIAL..."
+            }
+            EstadoConexion.DESCONECTADO_FAILSAFE -> {
+                vaultStatus = "BLOQUEADA EN REPOSO (Fail-Safe)"
             }
         }
     }
 
+    LaunchedEffect(eventosArduino) {
+        val ultimo = eventosArduino.firstOrNull() ?: return@LaunchedEffect
+        logs = (listOf(LogEntry(nowTime(), "Bluetooth", ultimo)) + logs).take(40)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            btManager.desconectarSeguro()
+        }
+    }
+
     val wifiConnected = hasNetwork(context)
-    val btEnabled = isBluetoothOn(context)
+    val btConnected = estadoBt == EstadoConexion.CONECTADO_SEGURO
+    val btEnabled = isBluetoothOn(context) || btConnected
 
     Column(
         modifier = modifier
@@ -197,8 +250,16 @@ fun VaultDashboardScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Panel Bóveda IoT", style = MaterialTheme.typography.titleLarge)
-            OutlinedButton(onClick = onLockSession) {
-                Text("Bloquear")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { solicitarPermisosYConectar() }) {
+                    Text(if (btConnected) "BT Conectado" else "Conectar BT")
+                }
+                OutlinedButton(onClick = {
+                    btManager.desconectarSeguro()
+                    onLockSession()
+                }) {
+                    Text("Bloquear")
+                }
             }
         }
 
@@ -222,6 +283,7 @@ fun VaultDashboardScreen(
                     }
                 }
                 Text("Auditoría cifrada: ${security.getAuditNote()}", style = MaterialTheme.typography.bodySmall)
+                Text("Pendientes de sincronizar: ${security.obtenerEventosPendientes().size}", style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -229,7 +291,7 @@ fun VaultDashboardScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Monitoreo", style = MaterialTheme.typography.titleMedium)
                 Text("Estado: $vaultStatus")
-                Text("Canales -> Wi-Fi/Red: ${if (wifiConnected) "Activo" else "Sin enlace"} | BT: ${if (btEnabled) "Activo" else "Apagado"}")
+                Text("Canales -> Wi-Fi/Red: ${if (wifiConnected) "Activo" else "Sin enlace"} | BT: ${if (btConnected) "Conectado HC-05" else if (btEnabled) "Encendido" else "Apagado"}")
                 Text("Intentos fallidos / 401: $failedAttempts")
 
                 Row(
@@ -238,7 +300,13 @@ fun VaultDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Monitoreo continuo")
-                    Switch(checked = monitoringActive, onCheckedChange = { monitoringActive = it })
+                    Switch(
+                        checked = monitoringActive,
+                        onCheckedChange = {
+                            monitoringActive = it
+                            btManager.setMonitoreoContinuo(it)
+                        }
+                    )
                 }
 
                 Text("Filtrar canal:", style = MaterialTheme.typography.labelMedium)
@@ -303,37 +371,60 @@ fun VaultDashboardScreen(
                         if (!sendEnabled) {
                             failedAttempts++
                             vaultStatus = "BLOQUEADA (Fail-Safe: envío desactivado)"
+                            security.encolarEventoOffline("FailSafe", "Envío deshabilitado por usuario")
                             logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Bloqueo por defecto: envío deshabilitado.")) + logs
                             return@Button
                         }
 
                         if (selectedAction == "Validar acceso") {
-                            if (!btEnabled) {
+                            if (!btConnected) {
                                 failedAttempts++
-                                vaultStatus = "BLOQUEADA (Fail-Safe: Bluetooth apagado)"
-                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo proximidad BT: enlace no disponible.")) + logs
+                                vaultStatus = "BLOQUEADA (Fail-Safe: sin conexión BT con Arduino)"
+                                security.encolarEventoOffline("Bluetooth", "Fallo validar acceso: BT no conectado")
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo proximidad BT: conecta con el HC-05.")) + logs
                             } else if (commandInput.trim().equals("VALIDAR_OK", ignoreCase = true)) {
-                                vaultStatus = "ACCESO VALIDADO EN PROXIMIDAD (BT)"
-                                security.saveAuditNote("Validación BT OK (${windowSeconds.toInt()}s)")
-                                if (monitoringActive) {
-                                    logs = listOf(LogEntry(nowTime(), "Bluetooth", "Acceso permitido por proximidad (${windowSeconds.toInt()}s).")) + logs
+                                val enviado = btManager.enviarComandoSeguro("VALIDAR_OK")
+                                if (enviado) {
+                                    vaultStatus = "ACCESO VALIDADO EN PROXIMIDAD (BT)"
+                                    security.saveAuditNote("Validación BT OK (${windowSeconds.toInt()}s)")
+                                    if (monitoringActive) {
+                                        logs = listOf(LogEntry(nowTime(), "Bluetooth", "Comando VALIDAR_OK enviado (${windowSeconds.toInt()}s).")) + logs
+                                    }
+                                } else {
+                                    failedAttempts++
                                 }
                             } else {
                                 failedAttempts++
                                 vaultStatus = "401 / RECHAZADO — BLOQUEADA (Fail-Safe)"
+                                security.encolarEventoOffline("Bluetooth", "Comando inválido '${commandInput.trim()}'")
                                 logs = listOf(LogEntry(nowTime(), "Bluetooth", "Clave/comando inválido '${commandInput.trim()}'.")) + logs
                             }
-                        } else {
-                            if (!wifiConnected) {
-                                failedAttempts++
-                                vaultStatus = "BLOQUEADA (Fail-Safe: sin Wi-Fi/TLS)"
-                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Error '$selectedAction': sin conectividad de red.")) + logs
+                        } else if (selectedAction == "Consultar estado") {
+                            if (btConnected) {
+                                btManager.enviarComandoSeguro("CONSULTAR_ESTADO")
+                                vaultStatus = "CONSULTANDO ESTADO AL MICROCONTROLADOR..."
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Solicitado estado serial al Arduino.")) + logs
+                            } else if (wifiConnected) {
+                                vaultStatus = "OPERATIVA — Consultar estado (HTTPS/TLS)"
+                                security.saveAuditNote("Consultar estado -> ${commandInput.trim()}")
+                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Consultar estado ejecutada (${windowSeconds.toInt()}s).")) + logs
                             } else {
-                                vaultStatus = "OPERATIVA — $selectedAction (HTTPS/TLS)"
-                                security.saveAuditNote("$selectedAction -> ${commandInput.trim()}")
-                                if (monitoringActive) {
-                                    logs = listOf(LogEntry(nowTime(), "Wi-Fi", "$selectedAction ejecutada (${windowSeconds.toInt()}s).")) + logs
-                                }
+                                failedAttempts++
+                                vaultStatus = "BLOQUEADA (Fail-Safe: sin BT ni Wi-Fi/TLS)"
+                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Error 'Consultar estado': sin conectividad.")) + logs
+                            }
+                        } else {
+                            btManager.sincronizarColaExternaSiHayRed()
+                            if (btConnected) {
+                                btManager.enviarComandoSeguro("CONSULTAR_ESTADO")
+                            }
+                            if (!wifiConnected) {
+                                vaultStatus = "SIN RED — EVENTOS EN COLA CIFRADA LOCAL"
+                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Sin red externa: eventos mantenidos en cola local cifrada.")) + logs
+                            } else {
+                                vaultStatus = "OPERATIVA — Sincronización ejecutada"
+                                security.saveAuditNote("Sincronización -> ${commandInput.trim()}")
+                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Sincronización solicitada (${windowSeconds.toInt()}s).")) + logs
                             }
                         }
                     },
