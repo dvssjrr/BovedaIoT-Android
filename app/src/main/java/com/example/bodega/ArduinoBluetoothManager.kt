@@ -25,6 +25,10 @@ enum class EstadoConexion {
     RECONECTANDO
 }
 
+/**
+ * Administrador de enlace Bluetooth HC-05 (9600 Baud) para Evaluación 4 - Bóveda IoT.
+ * Implementa comunicación serial bidireccional segura con HMAC-SHA256 y anti-replay.
+ */
 class ArduinoBluetoothManager(
     private val context: Context,
     private val vaultSecurity: VaultSecurity
@@ -38,7 +42,6 @@ class ArduinoBluetoothManager(
 
     private var socket: BluetoothSocket? = null
     private var outputStream: OutputStream? = null
-    private var secuenciaComando: Long = 1L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var jobLectura: Job? = null
@@ -50,8 +53,11 @@ class ArduinoBluetoothManager(
     private val _estadoConexion = MutableStateFlow(EstadoConexion.DESCONECTADO_FAILSAFE)
     val estadoConexion: StateFlow<EstadoConexion> = _estadoConexion
 
+    private val _estadoBovedaArduino = MutableStateFlow("BLOQUEADA (Fail-Safe Reposo)")
+    val estadoBovedaArduino: StateFlow<String> = _estadoBovedaArduino
+
     private val _historialEventos = MutableStateFlow<List<String>>(
-        listOf("[INIT] Sistema en bloqueo Fail-Safe por defecto (ISO 27400)")
+        listOf("[INIT] Sistema en bloqueo Fail-Safe por defecto (Evaluación 4 - ISO 27400)")
     )
     val historialEventos: StateFlow<List<String>> = _historialEventos
 
@@ -61,13 +67,13 @@ class ArduinoBluetoothManager(
     fun setMonitoreoContinuo(activo: Boolean) {
         _monitoreoContinuo.value = activo
         registrarEvento(
-            if (activo) "[ENERGIA] Monitoreo continuo activado"
-            else "[ENERGIA] Modo ahorro de bateria activo"
+            if (activo) "[ENERGIA] Monitoreo continuo activado (Latido 8s)"
+            else "[ENERGIA] Modo ahorro de energía activado"
         )
     }
 
     private fun registrarEvento(texto: String) {
-        _historialEventos.value = (listOf(texto) + _historialEventos.value).take(30)
+        _historialEventos.value = (listOf(texto) + _historialEventos.value).take(40)
     }
 
     @SuppressLint("MissingPermission")
@@ -97,13 +103,15 @@ class ArduinoBluetoothManager(
 
                 socket = tmpSocket
                 outputStream = tmpSocket.outputStream
-                secuenciaComando = 1L
                 _estadoConexion.value = EstadoConexion.CONECTADO_SEGURO
-                registrarEvento("[BT] Conectado de forma segura a ${device.name}")
+                registrarEvento("[BT] Enlace serial 9600 baudios establecido con ${device.name}")
 
                 iniciarBucleRecepcion(tmpSocket)
                 iniciarLatidoYReconexion()
                 sincronizarColaExternaSiHayRed()
+
+                // Consultar estado inicial del Arduino al conectar
+                enviarComandoSeguro("CONSULTAR_ESTADO")
             } catch (e: Exception) {
                 activarContingenciaFailSafe("Fallo enlace BT: ${e.message ?: "Desconectado"}")
                 programarReconexionAutomatica()
@@ -120,20 +128,44 @@ class ArduinoBluetoothManager(
                     val linea = reader.readLine() ?: break
                     val paqueteValido = vaultSecurity.validarYParsearPaquete(linea)
                     if (paqueteValido != null) {
-                        val (tipo, _, payload) = paqueteValido
-                        val mensaje = "[BT][$tipo] $payload"
+                        val (tipo, seq, payload) = paqueteValido
+                        val mensaje = "[BT][$tipo][SEQ:$seq] $payload"
                         registrarEvento(mensaje)
                         vaultSecurity.encolarEventoOffline("Bluetooth", mensaje)
+
+                        // Procesar respuestas conocidas del firmware de Evaluación 4
+                        procesarRespuestaFirmware(tipo, payload)
+
                         sincronizarColaExternaSiHayRed()
                     } else {
-                        registrarEvento("[ALERTA ISO] Trama descartada por fallo de integridad")
+                        registrarEvento("[ALERTA SEGURIDAD] Trama HMAC-SHA256 descartada (Integridad / Clave incorrecta)")
                     }
                 }
             } catch (_: Exception) {
                 if (isActive) {
-                    activarContingenciaFailSafe("Perdida de comunicacion serial")
+                    activarContingenciaFailSafe("Pérdida de comunicación serial con Arduino")
                     programarReconexionAutomatica()
                 }
+            }
+        }
+    }
+
+    private fun procesarRespuestaFirmware(tipo: String, payload: String) {
+        when {
+            tipo == "ACK" && payload == "BOVEDA_ABIERTA" -> {
+                _estadoBovedaArduino.value = "ACCESO CONCEDIDO (Bóveda Abierta)"
+            }
+            tipo == "ACK" && payload == "BOVEDA_BLOQUEADA" -> {
+                _estadoBovedaArduino.value = "BLOQUEADO FAIL-SAFE (Remoto)"
+            }
+            tipo == "ACK" && payload == "SISTEMA_RESTAURADO" -> {
+                _estadoBovedaArduino.value = "PIDIENDO CLAVE (Restaurado)"
+            }
+            tipo == "ESTADO" -> {
+                _estadoBovedaArduino.value = "ESTADO ARDUINO: $payload"
+            }
+            tipo.startsWith("ERR") -> {
+                _estadoBovedaArduino.value = "ERROR ARDUINO: $payload"
             }
         }
     }
@@ -162,30 +194,41 @@ class ArduinoBluetoothManager(
         }
     }
 
+    /**
+     * Envía un comando firmado con HMAC-SHA256 y SEQ monótono al Arduino.
+     */
     fun enviarComandoSeguro(accion: String): Boolean {
         if (_estadoConexion.value != EstadoConexion.CONECTADO_SEGURO || outputStream == null) {
-            activarContingenciaFailSafe("Envio bloqueado: enlace inactivo")
-            vaultSecurity.encolarEventoOffline("FailSafe", "Comando bloqueado: $accion")
+            activarContingenciaFailSafe("Envío bloqueado: enlace serial inactivo")
+            vaultSecurity.encolarEventoOffline("FailSafe", "Comando bloqueado por falta de enlace: $accion")
             return false
         }
 
         return try {
-            val trama = vaultSecurity.construirPaqueteSeguro("CMD", secuenciaComando++, accion)
+            val seq = vaultSecurity.getNextSequence()
+            val trama = vaultSecurity.construirPaqueteSeguro("CMD", seq, accion)
             outputStream?.write(trama.toByteArray(Charsets.UTF_8))
             outputStream?.flush()
             if (accion != "PING") {
-                registrarEvento("[TX] Comando enviado: $accion")
+                registrarEvento("[TX][SEQ:$seq] Comando enviado: $accion (HMAC-SHA256)")
             }
             true
         } catch (_: Exception) {
-            activarContingenciaFailSafe("Error al transmitir por serial")
+            activarContingenciaFailSafe("Error al transmitir por puerto serial Bluetooth")
             programarReconexionAutomatica()
             false
         }
     }
 
+    fun enviarValidarAcceso(): Boolean = enviarComandoSeguro("VALIDAR_OK")
+    fun enviarBloquear(): Boolean = enviarComandoSeguro("BLOQUEAR")
+    fun enviarResetLocal(): Boolean = enviarComandoSeguro("RESET_LOCAL")
+    fun enviarConsultarEstado(): Boolean = enviarComandoSeguro("CONSULTAR_ESTADO")
+    fun enviarPing(): Boolean = enviarComandoSeguro("PING")
+
     private fun activarContingenciaFailSafe(motivo: String) {
         _estadoConexion.value = EstadoConexion.DESCONECTADO_FAILSAFE
+        _estadoBovedaArduino.value = "BLOQUEADA (Fail-Safe)"
         registrarEvento("[FAIL-SAFE] $motivo")
     }
 
@@ -209,7 +252,7 @@ class ArduinoBluetoothManager(
 
                 if (conn.responseCode in 200..299) {
                     vaultSecurity.limpiarColaOffline()
-                    registrarEvento("[SYNC] ${pendientes.size} eventos sincronizados con servidor externo")
+                    registrarEvento("[SYNC] ${pendientes.size} eventos sincronizados exitosamente con servidor externo")
                 }
                 conn.disconnect()
             } catch (_: Exception) {
@@ -240,6 +283,6 @@ class ArduinoBluetoothManager(
         jobLectura?.cancel()
         jobSupervision?.cancel()
         cerrarRecursosSocket()
-        activarContingenciaFailSafe("Desconexion controlada")
+        activarContingenciaFailSafe("Desconexión controlada por el usuario")
     }
 }

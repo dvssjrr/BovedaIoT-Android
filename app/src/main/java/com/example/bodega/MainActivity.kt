@@ -13,16 +13,21 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.bodega.ui.theme.BodegaTheme
 import java.text.SimpleDateFormat
@@ -81,10 +86,18 @@ fun LoginScreen(
             .padding(24.dp),
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Bóveda de Credenciales IoT", style = MaterialTheme.typography.headlineSmall)
-        Spacer(modifier = Modifier.height(6.dp))
-        Text("Acceso seguro — ISO 27400 / Keystore", style = MaterialTheme.typography.bodyMedium)
-        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = "Bóveda de Credenciales IoT",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Evaluación 4 — HMAC-SHA256 & Anti-Replay (ISO 27400)",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.secondary
+        )
+        Spacer(modifier = Modifier.height(20.dp))
 
         OutlinedTextField(
             value = keyInput,
@@ -92,7 +105,7 @@ fun LoginScreen(
                 keyInput = it
                 errorText = null
             },
-            label = { Text("Clave Maestra") },
+            label = { Text("Clave Maestra de Aplicación") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth()
@@ -107,7 +120,7 @@ fun LoginScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(20.dp))
         Button(
             onClick = {
                 if (security.verifyMasterKey(keyInput)) {
@@ -126,6 +139,7 @@ fun LoginScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultDashboardScreen(
     security: VaultSecurity,
@@ -136,15 +150,14 @@ fun VaultDashboardScreen(
     val scrollState = rememberScrollState()
     val btManager = remember { ArduinoBluetoothManager(context, security) }
 
-    var activeRole by remember { mutableStateOf("Administrador (Wi-Fi/HTTPS)") }
     var monitoringActive by remember { mutableStateOf(true) }
-    var sendEnabled by remember { mutableStateOf(true) }
     var channelFilter by remember { mutableStateOf("Todos") }
-    var selectedAction by remember { mutableStateOf("Validar acceso") }
-    var commandInput by remember { mutableStateOf("VALIDAR_OK") }
-    var windowSeconds by remember { mutableFloatStateOf(15f) }
-    var vaultStatus by remember { mutableStateOf("BLOQUEADA EN REPOSO (Fail-Safe)") }
+    var customCommandInput by remember { mutableStateOf("") }
+
     var failedAttempts by remember { mutableIntStateOf(0) }
+    var showHmacDialog by remember { mutableStateOf(false) }
+    var hmacInputHex by remember { mutableStateOf(security.getHmacKeyHex()) }
+    var hmacErrorMsg by remember { mutableStateOf<String?>(null) }
 
     var serviceInput by remember { mutableStateOf("") }
     var userInput by remember { mutableStateOf("") }
@@ -153,23 +166,22 @@ fun VaultDashboardScreen(
 
     var logs by remember {
         mutableStateOf(
-            listOf(LogEntry(nowTime(), "Wi-Fi", "Sesión iniciada. Estado seguro por defecto."))
+            listOf(LogEntry(nowTime(), "Wi-Fi", "Sesión Evaluación 4 iniciada. Estado seguro por defecto."))
         )
     }
 
     val estadoBt by btManager.estadoConexion.collectAsState()
+    val estadoArduino by btManager.estadoBovedaArduino.collectAsState()
     val eventosArduino by btManager.historialEventos.collectAsState()
 
     fun intentarConectarHc05() {
         val hc05 = btManager.buscarDispositivoEmparejado("HC-05")
         if (hc05 != null) {
-            vaultStatus = "CONECTANDO CON HC-05..."
             btManager.conectar(hc05)
-            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Iniciando enlace serial con ${hc05.name}...")) + logs
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Iniciando enlace serial 9600 con ${hc05.name}...")) + logs
         } else {
             failedAttempts++
-            vaultStatus = "BLOQUEADA (Fail-Safe: HC-05 no emparejado)"
-            logs = listOf(LogEntry(nowTime(), "Bluetooth", "No se encontró HC-05 emparejado en ajustes.")) + logs
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "No se encontró HC-05 emparejado en ajustes de Android.")) + logs
         }
     }
 
@@ -178,11 +190,10 @@ fun VaultDashboardScreen(
     ) { result ->
         val denied = result.filterValues { !it }.keys
         if (denied.isEmpty()) {
-            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Permisos Bluetooth/red concedidos.")) + logs
+            logs = listOf(LogEntry(nowTime(), "Bluetooth", "Permisos Bluetooth concedidos.")) + logs
             intentarConectarHc05()
         } else {
             failedAttempts++
-            vaultStatus = "BLOQUEADA (Fail-Safe: sin permisos BT)"
             logs = listOf(LogEntry(nowTime(), "Bluetooth", "Permisos denegados (${denied.joinToString()}). Fail-Safe activo.")) + logs
         }
     }
@@ -202,23 +213,6 @@ fun VaultDashboardScreen(
             }
         } else {
             intentarConectarHc05()
-        }
-    }
-
-    LaunchedEffect(estadoBt) {
-        when (estadoBt) {
-            EstadoConexion.CONECTADO_SEGURO -> {
-                vaultStatus = "ENLACE BT SEGURO ACTIVO (HC-05)"
-            }
-            EstadoConexion.RECONECTANDO -> {
-                vaultStatus = "RECONECTANDO AUTOMATICAMENTE (Fail-Safe)..."
-            }
-            EstadoConexion.CONECTANDO -> {
-                vaultStatus = "ESTABLECIENDO ENLACE SERIAL..."
-            }
-            EstadoConexion.DESCONECTADO_FAILSAFE -> {
-                vaultStatus = "BLOQUEADA EN REPOSO (Fail-Safe)"
-            }
         }
     }
 
@@ -242,15 +236,19 @@ fun VaultDashboardScreen(
             .fillMaxSize()
             .verticalScroll(scrollState)
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // ENCABEZADO
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Panel Bóveda IoT", style = MaterialTheme.typography.titleLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Bóveda IoT — Evaluación 4", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Firmware UNO HMAC-SHA256 & Anti-Replay", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { solicitarPermisosYConectar() }) {
                     Text(if (btConnected) "BT Conectado" else "Conectar BT")
                 }
@@ -263,43 +261,106 @@ fun VaultDashboardScreen(
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Rol y Canal Operativo", style = MaterialTheme.typography.titleMedium)
-                listOf("Administrador (Wi-Fi/HTTPS)", "Usuario (BT Proximidad)").forEach { role ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = activeRole == role,
-                            onClick = {
-                                activeRole = role
-                                selectedAction = if (role.startsWith("Administrador")) {
-                                    "Consultar estado"
-                                } else {
-                                    "Validar acceso"
-                                }
-                            }
+        // DIÁLOGO CONFIGURACIÓN CLAVE HMAC (32 HEX)
+        if (showHmacDialog) {
+            AlertDialog(
+                onDismissRequest = { showHmacDialog = false },
+                title = { Text("Configurar Clave HMAC (Evaluación 4)") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "La clave HMAC debe tener exactamente 32 caracteres hexadecimales (16 bytes) " +
+                                    "y coincidir con la cargada en la EEPROM del Arduino (vía USB Serial).",
+                            style = MaterialTheme.typography.bodySmall
                         )
-                        Text(role)
+                        OutlinedTextField(
+                            value = hmacInputHex,
+                            onValueChange = {
+                                hmacInputHex = it.uppercase()
+                                hmacErrorMsg = null
+                            },
+                            label = { Text("Clave HMAC (32 caracteres HEX)") },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                        )
+                        if (hmacErrorMsg != null) {
+                            Text(hmacErrorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(
+                            "Aprovisionamiento USB Arduino:\nKEY:<32 hex>\nPIN:<4-8 dígitos>\nFIN",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp))
+                                .padding(8.dp)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            if (security.setHmacKeyHex(hmacInputHex)) {
+                                showHmacDialog = false
+                                logs = listOf(LogEntry(nowTime(), "Seguridad", "Clave HMAC actualizada: ${hmacInputHex.take(8)}...")) + logs
+                            } else {
+                                hmacErrorMsg = "Debe ser exacto 32 caracteres Hex (0-9, A-F)."
+                            }
+                        }
+                    ) {
+                        Text("Guardar")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showHmacDialog = false }) {
+                        Text("Cancelar")
                     }
                 }
-                Text("Auditoría cifrada: ${security.getAuditNote()}", style = MaterialTheme.typography.bodySmall)
-                Text("Pendientes de sincronizar: ${security.obtenerEventosPendientes().size}", style = MaterialTheme.typography.bodySmall)
-            }
+            )
         }
 
+        // CARD 1: ESTADO Y MONITOREO EN TIEMPO REAL
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Monitoreo", style = MaterialTheme.typography.titleMedium)
-                Text("Estado: $vaultStatus")
-                Text("Canales -> Wi-Fi/Red: ${if (wifiConnected) "Activo" else "Sin enlace"} | BT: ${if (btConnected) "Conectado HC-05" else if (btEnabled) "Encendido" else "Apagado"}")
-                Text("Intentos fallidos / 401: $failedAttempts")
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Estado del Microcontrolador", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = { showHmacDialog = true }) {
+                        Text("🔑", fontSize = 18.sp)
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (btConnected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = estadoArduino,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (btConnected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "Enlace BT: ${estadoBt.name} | HMAC: ${security.getHmacKeyHex().take(8)}...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (btConnected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+
+                Text("Canales -> Wi-Fi: ${if (wifiConnected) "Activo (HTTPS)" else "Sin red"} | BT HC-05: ${if (btConnected) "Conectado" else if (btEnabled) "Listo" else "Apagado"}")
+                Text("Eventos pendientes de sincronizar: ${security.obtenerEventosPendientes().size}")
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Monitoreo continuo")
+                    Text("Monitoreo continuo (Latido 8s PING)")
                     Switch(
                         checked = monitoringActive,
                         onCheckedChange = {
@@ -308,141 +369,188 @@ fun VaultDashboardScreen(
                         }
                     )
                 }
+            }
+        }
 
-                Text("Filtrar canal:", style = MaterialTheme.typography.labelMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    listOf("Todos", "Wi-Fi", "Bluetooth").forEach { filter ->
-                        RadioButton(
-                            selected = channelFilter == filter,
-                            onClick = { channelFilter = filter }
-                        )
-                        Text(filter, modifier = Modifier.padding(end = 8.dp))
+        // CARD 2: COMANDOS EVALUACIÓN 4 ARDUINO
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Panel de Control Arduino (Evaluación 4)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+                Text("Comandos directos firmados con HMAC-SHA256:", style = MaterialTheme.typography.bodySmall)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (btConnected) {
+                                btManager.enviarValidarAcceso()
+                            } else {
+                                failedAttempts++
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo al enviar VALIDAR_OK: BT no conectado.")) + logs
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("🔓 Validar Acceso", fontSize = 12.sp)
+                    }
+
+                    Button(
+                        onClick = {
+                            if (btConnected) {
+                                btManager.enviarBloquear()
+                            } else {
+                                failedAttempts++
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo al enviar BLOQUEAR: BT no conectado.")) + logs
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("🔒 Bloquear Remoto", fontSize = 12.sp)
                     }
                 }
 
-                val visibleLogs = if (channelFilter == "Todos") logs else logs.filter { it.channel == channelFilter }
-                Text("Registro de eventos:", style = MaterialTheme.typography.labelMedium)
-                visibleLogs.take(6).forEach { entry ->
-                    Text("[${entry.time}][${entry.channel}] ${entry.message}", style = MaterialTheme.typography.bodySmall)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (btConnected) {
+                                btManager.enviarResetLocal()
+                            } else {
+                                failedAttempts++
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo al enviar RESET_LOCAL: BT no conectado.")) + logs
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("🔄 Reset Keypad", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            if (btConnected) {
+                                btManager.enviarConsultarEstado()
+                            } else {
+                                failedAttempts++
+                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo al consultar estado: BT no conectado.")) + logs
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("📋 Estado", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            if (btConnected) {
+                                btManager.enviarPing()
+                            }
+                        },
+                        modifier = Modifier.weight(0.8f)
+                    ) {
+                        Text("💓 Ping", fontSize = 12.sp)
+                    }
+                }
+
+                HorizontalDivider()
+
+                Text("Enviar comando personalizado:", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customCommandInput,
+                        onValueChange = { customCommandInput = it.uppercase() },
+                        label = { Text("Comando (ej. VALIDAR_OK)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Button(
+                        onClick = {
+                            val cmd = customCommandInput.trim()
+                            if (cmd.isNotEmpty()) {
+                                if (btConnected) {
+                                    btManager.enviarComandoSeguro(cmd)
+                                    customCommandInput = ""
+                                } else {
+                                    failedAttempts++
+                                    logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo al enviar '$cmd': BT no conectado.")) + logs
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Enviar")
+                    }
                 }
             }
         }
 
+        // CARD 3: REGISTRO DE EVENTOS Y FILTRADO
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Activador", style = MaterialTheme.typography.titleMedium)
-
-                OutlinedTextField(
-                    value = commandInput,
-                    onValueChange = { commandInput = it },
-                    label = { Text("Comando / Dato (ej. VALIDAR_OK)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                listOf("Validar acceso", "Consultar estado", "Sincronizar").forEach { action ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = selectedAction == action,
-                            onClick = { selectedAction = action }
-                        )
-                        Text(action)
-                    }
-                }
-
-                Text("Ventana de tiempo: ${windowSeconds.toInt()}s")
-                Slider(
-                    value = windowSeconds,
-                    onValueChange = { windowSeconds = it },
-                    valueRange = 5f..60f
-                )
-
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Habilitar envío")
-                    Switch(checked = sendEnabled, onCheckedChange = { sendEnabled = it })
+                    Text("Registro Auditoría ISO 27400", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    TextButton(
+                        onClick = {
+                            btManager.sincronizarColaExternaSiHayRed()
+                        }
+                    ) {
+                        Text("Sincronizar Red")
+                    }
                 }
 
-                Button(
-                    onClick = {
-                        if (!sendEnabled) {
-                            failedAttempts++
-                            vaultStatus = "BLOQUEADA (Fail-Safe: envío desactivado)"
-                            security.encolarEventoOffline("FailSafe", "Envío deshabilitado por usuario")
-                            logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Bloqueo por defecto: envío deshabilitado.")) + logs
-                            return@Button
-                        }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Filtrar:", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 6.dp))
+                    listOf("Todos", "Wi-Fi", "Bluetooth").forEach { filter ->
+                        RadioButton(
+                            selected = channelFilter == filter,
+                            onClick = { channelFilter = filter }
+                        )
+                        Text(filter, modifier = Modifier.padding(end = 8.dp), fontSize = 12.sp)
+                    }
+                }
 
-                        if (selectedAction == "Validar acceso") {
-                            if (!btConnected) {
-                                failedAttempts++
-                                vaultStatus = "BLOQUEADA (Fail-Safe: sin conexión BT con Arduino)"
-                                security.encolarEventoOffline("Bluetooth", "Fallo validar acceso: BT no conectado")
-                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Fallo proximidad BT: conecta con el HC-05.")) + logs
-                            } else if (commandInput.trim().equals("VALIDAR_OK", ignoreCase = true)) {
-                                val enviado = btManager.enviarComandoSeguro("VALIDAR_OK")
-                                if (enviado) {
-                                    vaultStatus = "ACCESO VALIDADO EN PROXIMIDAD (BT)"
-                                    security.saveAuditNote("Validación BT OK (${windowSeconds.toInt()}s)")
-                                    if (monitoringActive) {
-                                        logs = listOf(LogEntry(nowTime(), "Bluetooth", "Comando VALIDAR_OK enviado (${windowSeconds.toInt()}s).")) + logs
-                                    }
-                                } else {
-                                    failedAttempts++
-                                }
-                            } else {
-                                failedAttempts++
-                                vaultStatus = "401 / RECHAZADO — BLOQUEADA (Fail-Safe)"
-                                security.encolarEventoOffline("Bluetooth", "Comando inválido '${commandInput.trim()}'")
-                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Clave/comando inválido '${commandInput.trim()}'.")) + logs
-                            }
-                        } else if (selectedAction == "Consultar estado") {
-                            if (btConnected) {
-                                btManager.enviarComandoSeguro("CONSULTAR_ESTADO")
-                                vaultStatus = "CONSULTANDO ESTADO AL MICROCONTROLADOR..."
-                                logs = listOf(LogEntry(nowTime(), "Bluetooth", "Solicitado estado serial al Arduino.")) + logs
-                            } else if (wifiConnected) {
-                                vaultStatus = "OPERATIVA — Consultar estado (HTTPS/TLS)"
-                                security.saveAuditNote("Consultar estado -> ${commandInput.trim()}")
-                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Consultar estado ejecutada (${windowSeconds.toInt()}s).")) + logs
-                            } else {
-                                failedAttempts++
-                                vaultStatus = "BLOQUEADA (Fail-Safe: sin BT ni Wi-Fi/TLS)"
-                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Error 'Consultar estado': sin conectividad.")) + logs
-                            }
-                        } else {
-                            btManager.sincronizarColaExternaSiHayRed()
-                            if (btConnected) {
-                                btManager.enviarComandoSeguro("CONSULTAR_ESTADO")
-                            }
-                            if (!wifiConnected) {
-                                vaultStatus = "SIN RED — EVENTOS EN COLA CIFRADA LOCAL"
-                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Sin red externa: eventos mantenidos en cola local cifrada.")) + logs
-                            } else {
-                                vaultStatus = "OPERATIVA — Sincronización ejecutada"
-                                security.saveAuditNote("Sincronización -> ${commandInput.trim()}")
-                                logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Sincronización solicitada (${windowSeconds.toInt()}s).")) + logs
-                            }
-                        }
-                    },
+                val visibleLogs = if (channelFilter == "Todos") logs else logs.filter { it.channel == channelFilter }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Ejecutar")
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        visibleLogs.take(8).forEach { entry ->
+                            Text(
+                                text = "[${entry.time}][${entry.channel}] ${entry.message}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
                 }
             }
         }
 
+        // CARD 4: ALMACÉN CIFRADO DE CREDENCIALES (HU-02)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Credenciales Cifradas (HU-02)", style = MaterialTheme.typography.titleMedium)
+                Text("Almacén Cifrado de Credenciales (HU-02)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
                 OutlinedTextField(
                     value = serviceInput,
                     onValueChange = { serviceInput = it },
-                    label = { Text("Servicio / Sistema (ej. Portal OT)") },
+                    label = { Text("Servicio / Sistema") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -456,7 +564,7 @@ fun VaultDashboardScreen(
                 OutlinedTextField(
                     value = secretInput,
                     onValueChange = { secretInput = it },
-                    label = { Text("Contraseña / Clave") },
+                    label = { Text("Contraseña / Secreto") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
@@ -464,32 +572,24 @@ fun VaultDashboardScreen(
 
                 Button(
                     onClick = {
-                        if (!wifiConnected) {
-                            failedAttempts++
-                            vaultStatus = "BLOQUEADA (Fail-Safe: sin Wi-Fi/TLS para gestión)"
-                            logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Gestión de credenciales bloqueada: sin red Wi-Fi.")) + logs
-                            return@Button
-                        }
                         val ok = security.saveCredential(serviceInput, userInput, secretInput)
                         if (ok) {
                             credentials = security.getCredentials()
-                            vaultStatus = "CREDENCIAL CIFRADA GUARDADA (HTTPS/TLS)"
                             logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Guardada credencial cifrada para '${serviceInput.trim()}'.")) + logs
                             serviceInput = ""
                             userInput = ""
                             secretInput = ""
                         } else {
                             failedAttempts++
-                            vaultStatus = "401 / DATOS INCOMPLETOS — BLOQUEADA"
                             logs = listOf(LogEntry(nowTime(), "Wi-Fi", "Intento de guardar credencial incompleta.")) + logs
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Guardar credencial cifrada")
+                    Text("Guardar Credencial Cifrada")
                 }
 
-                Text("Almacenadas (${credentials.size}):", style = MaterialTheme.typography.labelMedium)
+                Text("Credenciales guardadas (${credentials.size}):", style = MaterialTheme.typography.labelMedium)
                 credentials.forEach { item ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -497,8 +597,8 @@ fun VaultDashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${item.service} · ${item.username}", style = MaterialTheme.typography.bodyMedium)
-                            Text("Secreto: •••••••• (Keystore/AES)", style = MaterialTheme.typography.bodySmall)
+                            Text("${item.service} · ${item.username}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("Secreto: •••••••• (AES-256 SIV/GCM)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                         }
                         TextButton(
                             onClick = {
